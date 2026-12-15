@@ -72,6 +72,11 @@ type evalCommandParams struct {
 	fail                      bool
 	failDefined               bool
 	bundlePaths               repeatedStringFlag
+	pubKey                    string
+	pubKeyID                  string
+	algorithm                 string
+	scope                     string
+	excludeVerifyFiles        []string
 	schema                    *schemaFlags
 	target                    *util.EnumFlag
 	timeout                   time.Duration
@@ -367,6 +372,11 @@ access.
 	addFailFlag(evalCommand.Flags(), &params.fail, false)
 	addDataFlag(evalCommand.Flags(), &params.dataPaths)
 	addBundleFlag(evalCommand.Flags(), &params.bundlePaths)
+	addVerificationKeyFlag(evalCommand.Flags(), &params.pubKey)
+	addVerificationKeyIDFlag(evalCommand.Flags(), &params.pubKeyID, defaultPublicKeyID)
+	addSigningAlgFlag(evalCommand.Flags(), &params.algorithm, defaultTokenSigningAlg)
+	addBundleVerificationScopeFlag(evalCommand.Flags(), &params.scope)
+	addBundleVerificationExcludeFilesFlag(evalCommand.Flags(), &params.excludeVerifyFiles)
 	addInputFlag(evalCommand.Flags(), &params.inputPath)
 	addImportFlag(evalCommand.Flags(), &params.imports)
 	addPackageFlag(evalCommand.Flags(), &params.pkg)
@@ -636,11 +646,19 @@ func setupEval(args []string, params evalCommandParams) (*evalContext, error) {
 		regoArgs = append(regoArgs, rego.Package(params.pkg))
 	}
 
+	bvc, err := buildVerificationConfig(params.pubKey, params.pubKeyID, params.algorithm, params.scope, params.excludeVerifyFiles)
+	if err != nil {
+		return nil, err
+	}
+	if bvc != nil && !params.bundlePaths.isFlagSet() {
+		return nil, errors.New("enable bundle mode (ie. --bundle) to verify bundle files or directories")
+	}
+
 	if len(params.dataPaths.v) > 0 {
 		if params.optimizationLevel <= 0 {
 			regoArgs = append(regoArgs, rego.Load(params.dataPaths.v, ignored(params.ignore).Apply))
 		} else {
-			b, err := generateOptimizedBundle(params, false, ignored(params.ignore).Apply, params.dataPaths.v)
+			b, err := generateOptimizedBundle(params, false, ignored(params.ignore).Apply, params.dataPaths.v, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -650,13 +668,31 @@ func setupEval(args []string, params evalCommandParams) (*evalContext, error) {
 	}
 
 	if params.bundlePaths.isFlagSet() {
+		filter := buildCommandLoaderFilter(true, params.ignore)
 		if params.optimizationLevel <= 0 {
-			for _, bundleDir := range params.bundlePaths.v {
-				regoArgs = append(regoArgs, rego.LoadBundle(bundleDir))
+			if bvc != nil {
+				for _, bundleDir := range params.bundlePaths.v {
+					b, err := loader.NewFileLoader().
+						WithProcessAnnotation(true).
+						WithBundleLazyLoadingMode(bundle.HasExtension()).
+						WithBundleVerificationConfig(bvc).
+						WithRegoVersion(params.regoVersion()).
+						WithCapabilities(params.capabilities.C).
+						WithFilter(filter).
+						AsBundle(bundleDir)
+					if err != nil {
+						return nil, fmt.Errorf("loading error: %w", err)
+					}
+					regoArgs = append(regoArgs, rego.ParsedBundle(bundleDir, b))
+				}
+			} else {
+				for _, bundleDir := range params.bundlePaths.v {
+					regoArgs = append(regoArgs, rego.LoadBundle(bundleDir))
+				}
+				regoArgs = append(regoArgs, rego.WithFilter(filter))
 			}
-			regoArgs = append(regoArgs, rego.WithFilter(buildCommandLoaderFilter(true, params.ignore)))
 		} else {
-			b, err := generateOptimizedBundle(params, true, buildCommandLoaderFilter(true, params.ignore), params.bundlePaths.v)
+			b, err := generateOptimizedBundle(params, true, filter, params.bundlePaths.v, bvc)
 			if err != nil {
 				return nil, err
 			}
@@ -927,7 +963,7 @@ func (vis *astLocationResetVisitor) visit(x any) bool {
 	return false
 }
 
-func generateOptimizedBundle(params evalCommandParams, asBundle bool, filter loader.Filter, paths []string) (*bundle.Bundle, error) {
+func generateOptimizedBundle(params evalCommandParams, asBundle bool, filter loader.Filter, paths []string, bvc *bundle.VerificationConfig) (*bundle.Bundle, error) {
 	capabilities := params.capabilities.C
 	if capabilities == nil {
 		capabilities = ast.CapabilitiesForThisVersion(ast.CapabilitiesRegoVersion(params.regoVersion()))
@@ -938,6 +974,7 @@ func generateOptimizedBundle(params evalCommandParams, asBundle bool, filter loa
 		WithTarget(params.target.String()).
 		WithAsBundle(asBundle).
 		WithBundleLazyLoadingMode(bundle.HasExtension()).
+		WithBundleVerificationConfig(bvc).
 		WithOptimizationLevel(params.optimizationLevel).
 		WithOutput(bytes.NewBuffer(nil)).
 		WithEntrypoints(params.entrypoints.v...).

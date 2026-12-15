@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"os"
 	"path"
 	"path/filepath"
@@ -166,6 +167,119 @@ func TestInitRuntimeVerifiesBundleSignature(t *testing.T) {
 			if tc.expErr == "" {
 				if err != nil {
 					t.Fatalf("Unexpected error: %v", err)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatal("Expected error but got nil")
+			}
+			if !strings.Contains(err.Error(), tc.expErr) {
+				t.Fatalf("Expected error to contain %q but got %v", tc.expErr, err)
+			}
+		})
+	}
+}
+
+// TestEvalVerifiesBundleSignature covers `opa eval -b --verification-key`.
+func TestEvalVerifiesBundleSignature(t *testing.T) {
+	tests := []struct {
+		note      string
+		signed    bool
+		useBundle bool
+		pubKey    string
+		pubKeyID  string
+		optLevel  int
+		expErr    string
+		expOut    string
+	}{
+		{
+			note:      "default key id rejects unsigned bundle",
+			useBundle: true,
+			pubKey:    "secret",
+			pubKeyID:  defaultPublicKeyID,
+			expErr:    "bundle missing .signatures.json file",
+		},
+		{
+			note:      "empty key id rejects unsigned bundle",
+			useBundle: true,
+			pubKey:    "secret",
+			pubKeyID:  "",
+			expErr:    "bundle missing .signatures.json file",
+		},
+		{
+			note:      "default key id accepts signed bundle",
+			signed:    true,
+			useBundle: true,
+			pubKey:    "secret",
+			pubKeyID:  defaultPublicKeyID,
+			expOut:    "7",
+		},
+		{
+			note:      "wrong verification key rejects signed bundle",
+			signed:    true,
+			useBundle: true,
+			pubKey:    "wrong-secret",
+			pubKeyID:  defaultPublicKeyID,
+			expErr:    "failed to verify JWT signature",
+		},
+		{
+			note:      "verification key requires bundle flag",
+			signed:    true,
+			useBundle: false,
+			pubKey:    "secret",
+			pubKeyID:  defaultPublicKeyID,
+			expErr:    "enable bundle mode",
+		},
+		{
+			note:      "optimized eval rejects unsigned bundle",
+			useBundle: true,
+			pubKey:    "secret",
+			pubKeyID:  defaultPublicKeyID,
+			optLevel:  1,
+			expErr:    "bundle missing .signatures.json file",
+		},
+		{
+			note:      "optimized eval accepts signed bundle",
+			signed:    true,
+			useBundle: true,
+			pubKey:    "secret",
+			pubKeyID:  defaultPublicKeyID,
+			optLevel:  1,
+			expOut:    "7",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.note, func(t *testing.T) {
+			root := t.TempDir()
+			bundleFile := writeSignatureTestBundle(t, root, tc.signed, tc.pubKeyID)
+
+			params := newEvalCommandParams()
+			if tc.useBundle {
+				if err := params.bundlePaths.Set(bundleFile); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+			params.pubKey = tc.pubKey
+			params.pubKeyID = tc.pubKeyID
+			params.algorithm = "HS256"
+			params.optimizationLevel = tc.optLevel
+			if tc.optLevel > 0 {
+				if err := params.entrypoints.Set("test/p"); err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+			}
+
+			var out, errOut bytes.Buffer
+			_, err := eval([]string{"data.test.p"}, params, &out, &errOut)
+
+			if tc.expErr == "" {
+				if err != nil {
+					t.Fatalf("Unexpected error: %v", err)
+				}
+				if !strings.Contains(out.String(), tc.expOut) {
+					t.Fatalf("Expected output to contain %q, got %q", tc.expOut, out.String())
 				}
 				return
 			}
